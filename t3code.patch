@@ -1,0 +1,1184 @@
+diff --git a/apps/web/src/browser/BrowserSurfaceSlot.tsx b/apps/web/src/browser/BrowserSurfaceSlot.tsx
+index 072fe6f68e18992c038da15c3bbd99b7536746c3..e5f44f4d59732396656bd6c84cae439542c73f35 100644
+--- a/apps/web/src/browser/BrowserSurfaceSlot.tsx
++++ b/apps/web/src/browser/BrowserSurfaceSlot.tsx
+@@ -1,7 +1,9 @@
+ import { T } from "gt-react";
+-import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
++import { type ReactNode, useContext, useLayoutEffect, useRef, useState } from "react";
+ import { createPortal } from "react-dom";
+ 
++import { CanvasPageContext } from "../canvas/canvasBrowserLayer";
++import { CanvasPageSlot } from "../canvas/CanvasPageSlot";
+ import { Button } from "../components/ui/button";
+ import { Empty, EmptyContent, EmptyHeader, EmptyTitle } from "../components/ui/empty";
+ import { useOwnerWindow } from "../lib/ownerWindow";
+@@ -33,10 +35,20 @@ interface BrowserSurfaceSlotProps {
+  * way back to it instead. Only that explicit action moves the thread.
+  */
+ export function BrowserSurfaceSlot(props: BrowserSurfaceSlotProps) {
+-  return useOwnerWindow() === window ? (
++  const canvasNodeId = useContext(CanvasPageContext);
++  const isMainWindow = useOwnerWindow() === window;
++  if (!isMainWindow) return <BrowserInMainWindow className={props.className} />;
++  return canvasNodeId === null ? (
+     <MainWindowBrowserSurfaceSlot {...props} />
+   ) : (
+-    <BrowserInMainWindow className={props.className} />
++    <CanvasPageSlot
++      nodeId={canvasNodeId}
++      tabId={props.tabId}
++      visible={props.visible}
++      className={props.className}
++    >
++      {props.children}
++    </CanvasPageSlot>
+   );
+ }
+ 
+diff --git a/apps/web/src/browser/HostedBrowserWebview.tsx b/apps/web/src/browser/HostedBrowserWebview.tsx
+index 86af47b290d2c89fe90d566ffab010f09468bbdc..ff3f86134f533dbd41dde37b137d4fc0c9ac14aa 100644
+--- a/apps/web/src/browser/HostedBrowserWebview.tsx
++++ b/apps/web/src/browser/HostedBrowserWebview.tsx
+@@ -2,8 +2,9 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+ import type { DesktopPreviewColorScheme } from "@t3tools/contracts/ipc";
+ import type { PreviewViewportSetting } from "@t3tools/contracts/preview";
+ import { useShallow } from "zustand/react/shallow";
+-import { useEffect, useEffectEvent, useRef, useState } from "react";
++import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+ 
++import { followCanvas, pageLayerStyle, pageStyle } from "~/canvas/canvasBrowserLayer";
+ import { guestRequests, previewBridge } from "~/components/preview/previewBridge";
+ import {
+   preventThumbButtonFocus,
+@@ -105,6 +106,7 @@ export function HostedBrowserWebview(props: {
+       return {
+         content: current?.content ?? null,
+         cornerRadius: current?.cornerRadius ?? 0,
++        canvas: current?.canvas ?? null,
+         fitSourceContent: current?.fitSourceContent ?? false,
+         fittedSourceContent: current?.fittedSourceContent ?? null,
+         rect: resolveBrowserSurfacePanelRect(state.byTabId, runtimeTabId),
+@@ -155,6 +157,8 @@ export function HostedBrowserWebview(props: {
+   const [recoverySrc, setRecoverySrc] = useState(initialSrc);
+   const active = presentation.visible && presentation.rect !== null;
+   const shown = active || pictureInPicture;
++  const canvasPlacement = active ? presentation.canvas : null;
++  const onCanvas = canvasPlacement !== null;
+   const reportedShown = useEffectEvent(() => serverDriven && shown);
+   const remountCrashedWebview = useEffectEvent(() => {
+     setRecoverySrc(lostUrlRef.current ?? initialUrl ?? initialSrc);
+@@ -268,6 +272,17 @@ export function HostedBrowserWebview(props: {
+     webviewGeneration,
+   ]);
+ 
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pans and zooms the web view with the canvas outside React
++  useLayoutEffect(() => {
++    const wrapper = wrapperRef.current;
++    if (wrapper && onCanvas) return followCanvas(wrapper);
++  }, [
++    onCanvas,
++    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- The wrapper mounts once settings and config load.
++    clientSettingsHydrated,
++    config,
++  ]);
++
+   const lastRect = presentation.rect;
+   const layoutZoomFactor = useBrowserLayoutZoomFactor(zoomFactor);
+   const viewportWidth = viewport._tag === "fill" ? null : viewport.width;
+@@ -432,7 +447,11 @@ export function HostedBrowserWebview(props: {
+       ref={wrapperRef}
+       id={browserSurfaceElementId(runtimeTabId)}
+       className="fixed overflow-hidden bg-muted/35"
+-      style={{ ...wrapperStyle, overscrollBehavior: "contain" }}
++      style={{
++        ...wrapperStyle,
++        overscrollBehavior: "contain",
++        ...(canvasPlacement ? pageLayerStyle(canvasPlacement) : {}),
++      }}
+       onScroll={syncContentPresentation}
+       onMouseDown={preventThumbButtonFocus}
+       onMouseUp={(event) => takeThumbButtonNavigation(event, navigateThumb)}
+@@ -440,7 +459,14 @@ export function HostedBrowserWebview(props: {
+       data-preview-viewport={runtimeTabId}
+     >
+       {active ? <BrowserSurfaceGuard tabId={runtimeTabId} edge={-1} /> : null}
+-      <div className="relative" style={{ width: layout.canvasWidth, height: layout.canvasHeight }}>
++      <div
++        className="relative"
++        style={{
++          width: layout.canvasWidth,
++          height: layout.canvasHeight,
++          ...(canvasPlacement ? pageStyle(canvasPlacement) : {}),
++        }}
++      >
+         {deviceToolbarVisible && effectiveViewport._tag !== "fill" ? (
+           <BrowserDeviceToolbar
+             setting={effectiveViewport}
+diff --git a/apps/web/src/browser/browserSurfaceStore.ts b/apps/web/src/browser/browserSurfaceStore.ts
+index a199c12574f554dad740373d7407fe2f37a9439a..f2a7fb2c5b777d799c1d23b68e16b30d0c80e0dc 100644
+--- a/apps/web/src/browser/browserSurfaceStore.ts
++++ b/apps/web/src/browser/browserSurfaceStore.ts
+@@ -1,5 +1,7 @@
+ import { create } from "zustand";
+ 
++import type { CanvasPagePlacement } from "../canvas/canvasBrowserLayer";
++
+ export interface BrowserSurfaceRect {
+   readonly x: number;
+   readonly y: number;
+@@ -15,6 +17,8 @@ export interface BrowserSurfacePresentation {
+   readonly fittedSourceContent: BrowserSurfaceContentPresentation | null;
+   readonly fitSourceContent: boolean;
+   readonly cornerRadius: number;
++  /** Set while the page is on the canvas; `rect` is then its size there, before any zoom. */
++  readonly canvas: CanvasPagePlacement | null;
+   readonly updatedAt: number;
+   readonly owner: symbol | null;
+ }
+@@ -41,6 +45,7 @@ interface BrowserSurfaceStoreState {
+     visible: boolean,
+     cornerRadius: number,
+     zIndex: number,
++    canvas: CanvasPagePlacement | null,
+   ) => void;
+   readonly presentContent: (tabId: string, content: BrowserSurfaceContentPresentation) => void;
+   readonly release: (tabId: string, owner: symbol) => void;
+@@ -52,6 +57,7 @@ export interface BrowserSurfaceLease {
+     visible: boolean,
+     cornerRadius?: number,
+     zIndex?: number,
++    canvas?: CanvasPagePlacement | null,
+   ) => boolean;
+   readonly release: () => void;
+ }
+@@ -113,13 +119,14 @@ export const useBrowserSurfaceStore = create<BrowserSurfaceStoreState>()((set) =
+             fittedSourceContent: fitSourceContent ? (current?.content ?? null) : null,
+             fitSourceContent,
+             cornerRadius: current?.cornerRadius ?? 0,
++            canvas: null,
+             updatedAt: Date.now(),
+             owner,
+           },
+         },
+       };
+     }),
+-  present: (tabId, owner, rect, visible, cornerRadius, zIndex) =>
++  present: (tabId, owner, rect, visible, cornerRadius, zIndex, canvas) =>
+     set((state) => {
+       const current = state.byTabId[tabId];
+       if (current?.owner !== owner) return state;
+@@ -128,6 +135,7 @@ export const useBrowserSurfaceStore = create<BrowserSurfaceStoreState>()((set) =
+         current.visible === visible &&
+         current.cornerRadius === cornerRadius &&
+         current.zIndex === zIndex &&
++        current.canvas === canvas &&
+         rectEquals(current.rect, rect)
+       ) {
+         return state;
+@@ -135,7 +143,15 @@ export const useBrowserSurfaceStore = create<BrowserSurfaceStoreState>()((set) =
+       return {
+         byTabId: {
+           ...state.byTabId,
+-          [tabId]: { ...current, rect, visible, cornerRadius, zIndex, updatedAt: Date.now() },
++          [tabId]: {
++            ...current,
++            rect,
++            visible,
++            cornerRadius,
++            zIndex,
++            canvas,
++            updatedAt: Date.now(),
++          },
+         },
+       };
+     }),
+@@ -154,6 +170,7 @@ export const useBrowserSurfaceStore = create<BrowserSurfaceStoreState>()((set) =
+               fittedSourceContent: null,
+               fitSourceContent: false,
+               cornerRadius: 0,
++              canvas: null,
+               updatedAt: Date.now(),
+               owner: null,
+             },
+@@ -200,6 +217,7 @@ export const useBrowserSurfaceStore = create<BrowserSurfaceStoreState>()((set) =
+             visible: false,
+             fittedSourceContent: null,
+             fitSourceContent: false,
++            canvas: null,
+             updatedAt: Date.now(),
+             owner: null,
+           },
+@@ -220,10 +238,12 @@ export function acquireBrowserSurface(
+   useBrowserSurfaceStore.getState().claim(tabId, owner, fitSourceContent);
+ 
+   return {
+-    present: (rect, visible, cornerRadius = 0, zIndex = 30) => {
++    present: (rect, visible, cornerRadius = 0, zIndex = 30, canvas = null) => {
+       if (released) return false;
+       if (useBrowserSurfaceStore.getState().byTabId[tabId]?.owner !== owner) return false;
+-      useBrowserSurfaceStore.getState().present(tabId, owner, rect, visible, cornerRadius, zIndex);
++      useBrowserSurfaceStore
++        .getState()
++        .present(tabId, owner, rect, visible, cornerRadius, zIndex, canvas);
+       return true;
+     },
+     release: () => {
+diff --git a/apps/web/src/browser/openFileInPreview.ts b/apps/web/src/browser/openFileInPreview.ts
+index a5334f641944fabaa1ef182dec16c435df945a03..eba16830badf432f123cc92574d75230ab915c7b 100644
+--- a/apps/web/src/browser/openFileInPreview.ts
++++ b/apps/web/src/browser/openFileInPreview.ts
+@@ -116,6 +116,8 @@ export async function openUrlInPreview<E>(input: {
+ 
+ export async function openFileInPreview<AssetError, PreviewError>(input: {
+   readonly threadRef: ScopedThreadRef;
++  /** The server knows no thread by `threadRef`, so the file is found by `workspaceRoot` alone. */
++  readonly threadless?: boolean;
+   readonly filePath: string;
+   readonly workspaceRoot: string | undefined;
+   readonly httpBaseUrl: string;
+@@ -148,11 +150,14 @@ export async function openFileInPreview<AssetError, PreviewError>(input: {
+   const assetResult = await input.createAssetUrl({
+     environmentId: input.threadRef.environmentId,
+     input: {
+-      resource: {
+-        _tag: insideWorkspace ? "workspace-file" : "media-file",
+-        threadId: input.threadRef.threadId,
+-        path: input.filePath,
+-      },
++      resource:
++        input.threadless && input.workspaceRoot !== undefined
++          ? { _tag: "draft-workspace-file", cwd: input.workspaceRoot, path: input.filePath }
++          : {
++              _tag: insideWorkspace ? "workspace-file" : "media-file",
++              threadId: input.threadRef.threadId,
++              path: input.filePath,
++            },
+     },
+   });
+   if (assetResult._tag === "Failure") {
+diff --git a/apps/web/src/browserHistoryStore.ts b/apps/web/src/browserHistoryStore.ts
+index f8f5c040d2e4a45539f63f61650b2d19af29c352..a94418b6b2977894ce6b6f2de832e41fc278f911 100644
+--- a/apps/web/src/browserHistoryStore.ts
++++ b/apps/web/src/browserHistoryStore.ts
+@@ -30,6 +30,7 @@ import { readPrimaryEnvironmentId, usePrimaryEnvironmentId } from "~/state/envir
+ import { readPreparedConnection } from "~/state/session";
+ 
+ import { isLocalLoopbackHost, normalizeHostname } from "./browser/browserTargetResolver";
++import { owningProject } from "./canvas/canvas.logic";
+ import { useComposerDraftStore } from "./composerDraftStore";
+ import {
+   ensureClientSettingsHydrated,
+@@ -580,6 +581,8 @@ function deriveHistoryProjectKey(
+ 
+ /** Server threads name their project in the shell; drafts in the composer draft store. */
+ function readThreadProjectRef(ref: ScopedThreadRef): ScopedProjectRef | null {
++  const owner = owningProject(ref);
++  if (owner) return owner;
+   const projectId = readThreadShell(ref)?.projectId;
+   if (projectId) return scopeProjectRef(ref.environmentId, projectId);
+   const draft = useComposerDraftStore.getState().getDraftSessionByRef(ref);
+@@ -723,7 +726,8 @@ const EMPTY_HISTORY: ReadonlyArray<BrowserHistoryEntry> = [];
+ 
+ function useThreadHistoryProjectKey(ref: ScopedThreadRef): string | null {
+   const threadKey = scopedThreadKey(ref);
+-  const shellProjectId = useThreadWorkspace(ref)?.projectId ?? null;
++  const workspace = useThreadWorkspace(ref);
++  const shellProjectId = owningProject(ref)?.projectId ?? workspace?.projectId ?? null;
+   const draftProjectKey = useComposerDraftStore((state) => {
+     const draft = state.getDraftSessionByRef(ref);
+     return draft ? scopedProjectKey(scopeProjectRef(draft.environmentId, draft.projectId)) : null;
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index c2dc3f3c383f5b756708fc1df458dbbf924a33a1..3b1c82bf898cb010069d5eac591982bbcdbf6ac9 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -378,6 +378,8 @@ import {
+   type ComposerPromptHistory,
+ } from "./chat/composerPromptHistory";
+ import { DraftHeroHeadline } from "./chat/DraftHeroHeadline";
++import { DraftHeroProjectHeading } from "./chat/DraftHeroProjectHeading";
++import { DraftProjectName } from "./chat/DraftProjectName";
+ import { ExpandedImageDialogHost, openExpandedImagePreview } from "./chat/ExpandedImageDialog";
+ import { pendingDraftWork } from "./chat/pendingDraftWork";
+ import {
+@@ -549,7 +551,8 @@ type ChatViewProps =
+       onDiffPanelOpen?: () => void;
+       reserveTitleBarControlInset?: boolean;
+       forceExpandedMobileComposer?: boolean;
+-      embedded?: never;
++      /** A thread not sent yet, on a canvas. */
++      embedded?: SideChatParentPanel;
+       routeKind: "draft";
+       draftId: DraftId;
+     };
+@@ -648,7 +651,8 @@ export default function ChatView(props: ChatViewProps) {
+   const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+   const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
+   const draftId = routeKind === "draft" ? props.draftId : null;
+-  const handleNewThread = useNewThreadHandler();
++  const startThreadInMainView = useNewThreadHandler();
++  const handleNewThread = parentPanel?.startNewThread ?? startThreadInMainView;
+   const routeThreadRef = scopeThreadRef(environmentId, threadId);
+   const routeThreadKey = scopedThreadKey(routeThreadRef);
+   const currentRouteThreadKeyRef = useRef<string | null>(routeThreadKey);
+@@ -1227,7 +1231,7 @@ export default function ChatView(props: ChatViewProps) {
+     (isServerThread ? activeThread?.runtimeMode : undefined) ??
+     defaultRuntimeMode;
+   const isLocalDraftThread = !isServerThread && localDraftThread !== undefined;
+-  const canCheckoutPullRequestIntoThread = canWriteSourceControl && isLocalDraftThread;
++  const canCheckoutPullRequestIntoThread = canWriteSourceControl && isLocalDraftThread && !embedded;
+   const activeThreadId = activeThread?.id ?? null;
+   // Turn items can lag projection hydration; keep the environment locked through that gap.
+   const activeMessageCount = isServerThread
+@@ -2186,7 +2190,8 @@ export default function ChatView(props: ChatViewProps) {
+           reportedModelSelection,
+         );
+   const showComposerContextStrip =
+-    !embedded &&
++    // Embedded, only a thread not sent yet still has these to choose.
++    (!embedded || isDraftHeroState) &&
+     shouldShowComposerContextStrip({
+       isDraftHeroState,
+       persistInActiveThreads: settings.persistComposerContextStrip,
+@@ -3738,6 +3743,7 @@ export default function ChatView(props: ChatViewProps) {
+     acknowledgeActiveThreadWoke,
+     onSideChat: sideChat.available ? sendSideChatStable : undefined,
+     sideChatDisabledReason,
++    handleNewThread,
+     handleNewThreadInActiveProject,
+     persistThreadSettingsForNextTurn,
+     linkCheckoutPullRequest,
+@@ -4478,11 +4484,20 @@ export default function ChatView(props: ChatViewProps) {
+                             : undefined
+                         }
+                       >
+-                        <DraftHeroHeadline
+-                          draftId={draftId}
+-                          activeProjectRef={activeProjectRef}
+-                          activeProjectTitle={activeProject?.title ?? null}
+-                        />
++                        {embedded ? (
++                          // A canvas belongs to its project, so there is none to choose.
++                          <div className="[@container_canvas-chat_(max-height:26rem)]:hidden">
++                            <DraftHeroProjectHeading projectName={activeProject?.title ?? ""}>
++                              <DraftProjectName value={activeProject?.title ?? ""} singleLine />
++                            </DraftHeroProjectHeading>
++                          </div>
++                        ) : (
++                          <DraftHeroHeadline
++                            draftId={draftId}
++                            activeProjectRef={activeProjectRef}
++                            activeProjectTitle={activeProject?.title ?? null}
++                          />
++                        )}
+                       </div>
+                     </div>
+                   ) : null}
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 51e109708f545aa6c362b861cf95a3241b1f0706..f76ef65cadc986fd2dbb0787a3a1d373058e00bb 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -145,6 +145,9 @@ import {
+ } from "../hooks/useThreadActions";
+ import { useHandleNewThread } from "../hooks/useHandleNewThread";
+ import { useProjectPin } from "../hooks/useProjectGroupUpdate";
++import { isInProject } from "../canvas/canvas.logic";
++import { useCanvasProjectRefs } from "../canvas/canvasStore";
++import { SidebarCanvasRows } from "../canvas/SidebarCanvasRows";
+ import { useSidebarProjectGroups } from "../hooks/useSidebarProjectGroups";
+ import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
+ import { registerAdvanceToNextThread } from "../advanceToNextThread";
+@@ -1102,6 +1105,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     },
+   });
+   const boringSidebarEnabled = useClientSettings((settings) => settings.boringSidebarEnabled);
++  const canvasProjectRefs = useCanvasProjectRefs();
+   const manualProjectOrder = useClientSettings(
+     (settings) => settings.sidebarProjectSortOrder === "manual",
+   );
+@@ -1529,7 +1533,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+         : scopedProjectGroups
+       : null,
+     keepEmptyFolders: (group) =>
+-      scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
++      scopedProjectGroups.length > 0 ||
++      (!group.archived &&
++        (group.pinned || canvasProjectRefs.some((ref) => isInProject(group, ref)))),
+   });
+ 
+   const setThreadGroups = useSetThreadGroups();
+@@ -4314,6 +4320,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+                               onNewThread={startThreadInProjectFolder}
+                               onContextMenu={handleProjectFolderContextMenu}
+                             />,
++                            <SidebarCanvasRows
++                              key={`project-folder-canvases:${folder.group.projectKey}`}
++                              group={folder.group}
++                              collapsed={folder.collapsed}
++                              parent={folderRow}
++                            />,
+                           );
+                           for (const thread of folder.threads) {
+                             items.push(renderThreadRow(thread, "active", folderRow));
+diff --git a/apps/web/src/components/chat/ThreadVisitWatermark.tsx b/apps/web/src/components/chat/ThreadVisitWatermark.tsx
+index 591bece1bb7ca4ed4cec0488099ec54f2abb6055..2a937977cf38a617aa78d9f472cd78daceb46131 100644
+--- a/apps/web/src/components/chat/ThreadVisitWatermark.tsx
++++ b/apps/web/src/components/chat/ThreadVisitWatermark.tsx
+@@ -5,7 +5,9 @@ import { threadWokeAt } from "@t3tools/client-runtime/state/thread-settled";
+ import { createThreadVisitTracker } from "@t3tools/client-runtime/state/thread-visits";
+ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+ import * as Atom from "effect/reactivity/Atom";
++import { use } from "react";
+ 
++import { UnreadThreadContext } from "../../canvas/unreadThread";
+ import { environmentCatalog } from "../../connection/catalog";
+ import { useThreadHtmlPreviewTheme } from "../../hooks/useHtmlRenderTheme";
+ import { getDocumentActivity, subscribeDocumentActivity } from "../../lib/documentActivity";
+@@ -65,7 +67,11 @@ function threadVisitTrackerFor(view: Window) {
+ // shell's updatedAt, which ticks while a run streams. The tracker subscribes to
+ // it outside React, so ChatView keeps reading the quiet shell.
+ export function ThreadVisitWatermark(props: { readonly threadRef: ScopedThreadRef }) {
+-  useAtomMount(threadVisitTrackerFor(useOwnerWindow())(props.threadRef));
+   useThreadHtmlPreviewTheme(props.threadRef);
++  return use(UnreadThreadContext) ? null : <ThreadVisit threadRef={props.threadRef} />;
++}
++
++function ThreadVisit(props: { readonly threadRef: ScopedThreadRef }) {
++  useAtomMount(threadVisitTrackerFor(useOwnerWindow())(props.threadRef));
+   return null;
+ }
+diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
+index 3c478d1351e6313ccf4edaef06328c1e586d306a..90413eb3630dbbaaf05f4a783a50c090a97ee3c7 100644
+--- a/apps/web/src/components/chat/useComposerSend.ts
++++ b/apps/web/src/components/chat/useComposerSend.ts
+@@ -77,7 +77,7 @@ import {
+ } from "@t3tools/shared/composerContextClipboard";
+ import { newMessageId, newThreadId } from "~/lib/utils";
+ import { planAdvanceToNextThread } from "../../advanceToNextThread";
+-import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
++import type { NewThreadHandler } from "../../hooks/useHandleNewThread";
+ import { readPendingWorkspaceDefault } from "../../lib/draftWorkspaceDefaults";
+ import { buildThreadRouteParams } from "../../threadRoutes";
+ import {
+@@ -322,6 +322,7 @@ interface ComposerSendInput {
+   readonly onSideChat?: ((message: SideChatMessage | undefined) => Promise<boolean>) | undefined;
+   /** Refuses `/side` with this reason and keeps the draft. */
+   readonly sideChatDisabledReason: string | null;
++  readonly handleNewThread: NewThreadHandler;
+   readonly handleNewThreadInActiveProject: () => void;
+   readonly persistThreadSettingsForNextTurn: (input: {
+     threadId: ThreadId;
+@@ -415,12 +416,12 @@ export function useComposerSend(input: ComposerSendInput) {
+     acknowledgeActiveThreadWoke,
+     onSideChat,
+     sideChatDisabledReason,
++    handleNewThread,
+     handleNewThreadInActiveProject,
+     persistThreadSettingsForNextTurn,
+     linkCheckoutPullRequest,
+   } = input;
+   const linkedEnvironments = useLinkedEnvironments(environmentId);
+-  const handleNewThread = useNewThreadHandler();
+   const navigate = useNavigate();
+   const clientSettingsHydrated = useClientSettingsHydrated();
+   const startThreadTurn = useOrchestrationCommand(startComposerTurn, {
+diff --git a/apps/web/src/components/files/FilePreviewPanel.tsx b/apps/web/src/components/files/FilePreviewPanel.tsx
+index d231164a8ae9c4f69138adad79f132d2591e6dc3..ef8ec438a7c5d740e2d43608760d1aae729c4c50 100644
+--- a/apps/web/src/components/files/FilePreviewPanel.tsx
++++ b/apps/web/src/components/files/FilePreviewPanel.tsx
+@@ -207,6 +207,8 @@ interface FilePreviewPanelProps {
+   /** Shown over the chat to read one file: Markdown opens rendered and the explorer closed. */
+   dialog?: boolean;
+   composerDraftTarget: ScopedThreadRef | DraftId;
++  /** Whether the server knows no thread by `threadRef`. By default, when the target is a draft. */
++  threadless?: boolean | undefined;
+   keybindings: ResolvedKeybindingsConfig;
+   availableEditors: ReadonlyArray<EditorId>;
+   openInShortcutEnabled: boolean;
+@@ -1599,6 +1601,7 @@ function FilePreviewPanelContent({
+   threadRef,
+   dialog = false,
+   composerDraftTarget,
++  threadless,
+   keybindings,
+   availableEditors,
+   openInShortcutEnabled,
+@@ -1618,7 +1621,7 @@ function FilePreviewPanelContent({
+   });
+   const relativePath =
+     attachment === undefined ? resolveFilePreviewPath(requestedPath, cwd) : requestedPath;
+-  const draft = typeof composerDraftTarget === "string";
++  const draft = threadless ?? typeof composerDraftTarget === "string";
+   const addReviewComment = useComposerDraftStore((store) => store.addReviewComment);
+   const quoteReadOnlySelection = (filePath: string, selection: ReadOnlySourceQuoteSelection) => {
+     addReviewComment(
+@@ -1975,6 +1978,7 @@ function FilePreviewPanelContent({
+     void (async () => {
+       const result = await openFileInPreview({
+         threadRef,
++        threadless: draft,
+         filePath: absolutePath,
+         workspaceRoot: cwd,
+         httpBaseUrl: environmentHttpBaseUrl,
+diff --git a/apps/web/src/components/preview/PreviewView.tsx b/apps/web/src/components/preview/PreviewView.tsx
+index 16065d38893c971626474cbfa2f5362b792bccbb..a51c9d47e78d6c6c1cfb1c66f7fe86fdad780e50 100644
+--- a/apps/web/src/components/preview/PreviewView.tsx
++++ b/apps/web/src/components/preview/PreviewView.tsx
+@@ -101,6 +101,7 @@ import { revealInFileExplorerLabel } from "./fileExplorerLabel";
+ import { EnvironmentMachineIcon } from "~/components/EnvironmentMachineIcon";
+ import { Badge } from "~/components/ui/badge";
+ import { BrowserSurfaceSlot } from "~/browser/BrowserSurfaceSlot";
++import { useIsIdleOnCanvas } from "~/canvas/canvasBrowserLayer";
+ import { toggleDesktopTabDevTools } from "~/browser/desktopTabLifetime";
+ import {
+   alternatePreviewRuntime,
+@@ -141,6 +142,8 @@ type SavedCaptureArtifact = Pick<
+ 
+ interface Props {
+   threadRef: ScopedThreadRef;
++  /** The chat that picked elements go to, when that is not the thread's own. */
++  composerTarget?: ScopedThreadRef | undefined;
+   tabId?: string | null;
+   configuredUrls?: ReadonlyArray<string> | undefined;
+   visible: boolean;
+@@ -206,6 +209,7 @@ function focusPreviewPage(runtimeTabId: string) {
+ 
+ export function PreviewView({
+   threadRef,
++  composerTarget = threadRef,
+   tabId: requestedTabId,
+   configuredUrls,
+   visible,
+@@ -245,6 +249,7 @@ export function PreviewView({
+   const adjust = useAtomCommand(previewEnvironment.adjust, "preview appearance or zoom");
+ 
+   usePreviewSession(threadRef);
++  const idleOnCanvas = useIsIdleOnCanvas();
+ 
+   const tabId = requestedTabId ?? previewState.activeTabId;
+   const runtimeTabId = tabId
+@@ -906,7 +911,7 @@ export function PreviewView({
+       const cropDropped = screenshotFailed || capture.status === "failed";
+       const annotation = capture.status === "failed" ? { ...picked, screenshot: null } : picked;
+       if (capture.status === "captured") await readComposerImageBytes(capture.file);
+-      addPreviewAnnotation(threadRef, annotation);
++      addPreviewAnnotation(composerTarget, annotation);
+       if (cropDropped) {
+         toastManager.add(
+           stackedThreadToast({
+@@ -930,7 +935,7 @@ export function PreviewView({
+             } satisfies ComposerImageAttachment)
+           : null;
+       if (image) {
+-        addImage(threadRef, image);
++        addImage(composerTarget, image);
+       }
+       if (
+         submission === "send" &&
+@@ -999,7 +1004,7 @@ export function PreviewView({
+   );
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to preview and desktop menu actions while the view is visible
+   useEffect(() => {
+-    if (!visible) return;
++    if (!visible || idleOnCanvas) return;
+     const unsubscribeAction = subscribePreviewAction((action) => onPreviewAction(action), view);
+     // A focused page swallows its own keydowns, so the desktop forwards these
+     // shortcuts from the guest as menu actions instead. The guest is in the main window.
+@@ -1016,7 +1021,7 @@ export function PreviewView({
+       unsubscribeAction();
+       unsubscribeMenu?.();
+     };
+-  }, [visible, view]);
++  }, [visible, idleOnCanvas, view]);
+ 
+   const desktopSlotShown = Boolean(
+     runtimeTabId && snapshot && !isServerTab && !showEmptyState && previewBridge,
+diff --git a/apps/web/src/components/sidebar/SidebarChrome.tsx b/apps/web/src/components/sidebar/SidebarChrome.tsx
+index 8999090de9354118e5c4dac4ed22401ae9bfbf7c..c8c731825192dc23a3eaf444c0b3c6de6a33e71b 100644
+--- a/apps/web/src/components/sidebar/SidebarChrome.tsx
++++ b/apps/web/src/components/sidebar/SidebarChrome.tsx
+@@ -2,6 +2,7 @@ import {
+   ArrowLeftIcon,
+   ArrowRightIcon,
+   ChartNoAxesColumnIcon,
++  FrameIcon,
+   SettingsIcon,
+   GiftIcon,
+ } from "lucide-react";
+@@ -11,6 +12,7 @@ import { memo } from "react";
+ import { Link, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
+ 
+ import { useAtomValue } from "@effect/atom-react";
++import { canvasShortcutLabel, isCanvasPage, useToggleCanvas } from "../../canvas/canvasNavigation";
+ import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
+ import { useHiddenNavigationEntries } from "../../hooks/useHiddenNavigationEntries";
+ import { isHomeDraftOpen } from "../../homeDraft";
+@@ -222,10 +224,15 @@ function SidebarBrandMark({ onBackdrop }: { onBackdrop: boolean }) {
+ function SidebarUtilityItem({
+   icon,
+   label,
++  tooltip = label,
++  active,
+   onClick,
+ }: {
+   icon: ReactNode;
+   label: string;
++  tooltip?: string;
++  /** Set for a button that toggles. */
++  active?: boolean;
+   onClick: () => void;
+ }) {
+   return (
+@@ -233,11 +240,17 @@ function SidebarUtilityItem({
+     <SidebarMenuItem className="min-w-0 *:max-w-full">
+       <SharedTooltipTrigger
+         render={
+-          <SidebarMenuButton aria-label={label} onClick={onClick} size="icon">
++          <SidebarMenuButton
++            aria-label={label}
++            aria-pressed={active}
++            isActive={active ?? false}
++            onClick={onClick}
++            size="icon"
++          >
+             {icon}
+           </SidebarMenuButton>
+         }
+-        label={label}
++        label={tooltip}
+       />
+     </SidebarMenuItem>
+   );
+@@ -251,6 +264,8 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
+   const isOnUtilityPage = useLocation({
+     select: (location) => isSidebarUtilityPage(location.pathname),
+   });
++  const toggleCanvas = useToggleCanvas();
++  const isOnCanvas = useLocation({ select: (location) => isCanvasPage(location.pathname) });
+   const hasMcpFailures = useAtomValue(hasMcpFailuresAtom);
+   const isWrappedUnopened = useWrappedUnopened();
+   const pullRequestsSupported = usePullRequestsSupported();
+@@ -284,6 +299,11 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
+     void navigate({ to: "/usage" });
+   };
+ 
++  const handleCanvasClick = () => {
++    closeMobileSidebar();
++    toggleCanvas();
++  };
++
+   const handleWrappedClick = () => {
+     closeMobileSidebar();
+     void navigate({ to: "/wrapped" });
+@@ -323,6 +343,13 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
+             label={gt`Settings`}
+             onClick={handleSettingsClick}
+           />
++          <SidebarUtilityItem
++            icon={<FrameIcon />}
++            label={gt`Canvas`}
++            tooltip={gt`Canvas (${{ shortcut: canvasShortcutLabel() }})`}
++            active={isOnCanvas}
++            onClick={handleCanvasClick}
++          />
+           {pullRequestsSupported && !hiddenEntries.includes("pullRequests") ? (
+             <SidebarUtilityItem
+               icon={<PullRequestGlyph.pullRequest />}
+diff --git a/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx b/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
+index f6456a7050d7cc02075e42d1d0e50c49c1645283..1e128ad02aca7c35bcd8010195b189ed72c95bdb 100644
+--- a/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
++++ b/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
+@@ -9,6 +9,7 @@ import { memo, useState } from "react";
+ import { observeResize } from "~/lib/observeResize";
+ import { cn } from "~/lib/utils";
+ import { textDirection } from "~/textDirection";
++import { NewCanvasButton } from "../../canvas/SidebarCanvasRows";
+ import { contextMenuSourceOf } from "../../contextMenuSource";
+ import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
+ import { useUiStateStore } from "../../uiStateStore";
+@@ -175,10 +176,10 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+             <span className="sr-only">{m(FOLDER_DOT_LABEL[dot])}</span>
+           </span>
+         ) : null}
+-        {/* Widens to the new-thread button while it shows; empty, it also gives back its flex gap. */}
++        {/* Widens to the new-canvas and new-thread buttons while they show; empty, it also gives back its flex gap. */}
+         <span
+           className={cn(
+-            "flex min-w-0 shrink-0 justify-end group-hover/project-folder:min-w-4 group-has-[[data-sidebar-action-for]:focus]/project-folder:min-w-4 pointer-coarse:min-w-4",
++            "flex min-w-0 shrink-0 justify-end group-hover/project-folder:min-w-10 group-has-[[data-sidebar-action-for]:focus]/project-folder:min-w-10 pointer-coarse:min-w-10",
+             !hasCount &&
+               "-ml-2.5 group-hover/project-folder:ml-0 group-has-[[data-sidebar-action-for]:focus]/project-folder:ml-0 pointer-coarse:ml-0",
+           )}
+@@ -199,6 +200,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+       </button>
+       {/* Sits over the count, which hides on hover or focus, and left of the chevron. */}
+       <span className="absolute inset-y-0 right-6 flex items-center opacity-0 focus-within:opacity-100 group-hover/project-folder:opacity-100 pointer-coarse:opacity-100">
++        <NewCanvasButton group={group} rowId={rowId} />
+         <SharedTooltipTrigger
+           render={
+             <Button
+diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+index c0100efffe19f9567722ba8cd815346a2eb71467..f1ca343805caaabcc76c716dae5a9f0e5781eaaf 100644
+--- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
+@@ -954,7 +954,9 @@ type SidebarThreadRowProps = {
+ };
+ 
+ // Mounted only while renaming, so each rename starts uncommitted.
+-function ThreadRenameInput(props: {
++export function ThreadRenameInput(props: {
++  /** What is being renamed, when that is not a thread. */
++  label?: string;
+   title: string;
+   onTitleChange: (title: string) => void;
+   onCommit: () => void;
+@@ -982,7 +984,7 @@ function ThreadRenameInput(props: {
+       autoFocus
+       value={props.title}
+       dir="auto"
+-      aria-label={gt`Thread title`}
++      aria-label={props.label ?? gt`Thread title`}
+       onChange={(event) => props.onTitleChange(event.target.value)}
+       onFocus={(event) => event.currentTarget.select()}
+       onKeyDown={handleKeyDown}
+diff --git a/apps/web/src/composerDraftStore.ts b/apps/web/src/composerDraftStore.ts
+index 427f4c636d28c91b0e60ecf43f5b680fc7d4a926..de8b379d328f6c10cda76c9c8d5506c7ad445071 100644
+--- a/apps/web/src/composerDraftStore.ts
++++ b/apps/web/src/composerDraftStore.ts
+@@ -1666,7 +1666,7 @@ function logicalProjectDraftKey(logicalProjectKey: string): string {
+   return logicalProjectKey.trim();
+ }
+ 
+-const GROUP_DRAFT_KEY_SEPARATOR = "\ngroup:";
++export const GROUP_DRAFT_KEY_SEPARATOR = "\ngroup:";
+ 
+ /**
+  * The key a project's draft is mapped under. A group draft has its own key, so a logical project
+diff --git a/apps/web/src/contextMenuFallback.ts b/apps/web/src/contextMenuFallback.ts
+index 5462df39405635acbd43d51511cb598b9f11e19b..3be8b651149a15787378132b8151cd382bab1e4f 100644
+--- a/apps/web/src/contextMenuFallback.ts
++++ b/apps/web/src/contextMenuFallback.ts
+@@ -172,6 +172,16 @@ const ICON_PATHS: Record<string, ReadonlyArray<{ tag: string; attrs: Record<stri
+     { tag: "path", attrs: { d: "M3 5a2 2 0 0 0 2 2h3" } },
+     { tag: "path", attrs: { d: "M3 3v13a2 2 0 0 0 2 2h3" } },
+   ],
++  "square-terminal": [
++    { tag: "path", attrs: { d: "m7 11 2-2-2-2" } },
++    { tag: "path", attrs: { d: "M11 13h4" } },
++    { tag: "rect", attrs: { width: "18", height: "18", x: "3", y: "3", rx: "2" } },
++  ],
++  globe: [
++    { tag: "circle", attrs: { cx: "12", cy: "12", r: "10" } },
++    { tag: "path", attrs: { d: "M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" } },
++    { tag: "path", attrs: { d: "M2 12h20" } },
++  ],
+   "text-search": [
+     { tag: "path", attrs: { d: "M21 5H3" } },
+     { tag: "path", attrs: { d: "M10 12H3" } },
+diff --git a/apps/web/src/hooks/useHandleNewThread.ts b/apps/web/src/hooks/useHandleNewThread.ts
+index 47717dff7eb9a89547e74b11ded01ca36481f3a0..2c0137b36b976a5fb89c1b10948561a4942af298 100644
+--- a/apps/web/src/hooks/useHandleNewThread.ts
++++ b/apps/web/src/hooks/useHandleNewThread.ts
+@@ -98,7 +98,7 @@ export function useNewThreadHandler() {
+ 
+ export type NewThreadHandler = ReturnType<typeof createNewThreadHandler>;
+ 
+-export function createNewThreadHandler(router: AnyRouter) {
++export function createNewThreadHandler(router: Pick<AnyRouter, "state" | "navigate">) {
+   const getCurrentRouteTarget = () => {
+     const currentRouteParams = router.state.matches[router.state.matches.length - 1]?.params ?? {};
+     return resolveThreadRouteTarget(currentRouteParams);
+diff --git a/apps/web/src/lib/sideChatPane.ts b/apps/web/src/lib/sideChatPane.ts
+index 9700044fcaf0e645b4de208b0f29c49f1f1e32b3..4fcfc2b1666e87fe10dcd0c6b2b85a34fe84bb05 100644
+--- a/apps/web/src/lib/sideChatPane.ts
++++ b/apps/web/src/lib/sideChatPane.ts
+@@ -10,6 +10,7 @@ import type { SideThreadOpenTarget } from "@t3tools/contracts/settings";
+ import type { ToolCallDiffTarget } from "../diffPanelStore";
+ import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
+ import type { useNavigate } from "@tanstack/react-router";
++import type { NewThreadHandler } from "../hooks/useHandleNewThread";
+ 
+ import { getClientSettings } from "../hooks/useSettings";
+ import { linkedThreadRouteParams } from "../linkedThreadSurface";
+@@ -32,6 +33,8 @@ export interface SideChatParentPanel {
+   readonly hostRef: ScopedThreadRef;
+   readonly openToolDiff: (target: ToolCallDiffTarget) => void;
+   readonly runShellCommand: (command: string) => void;
++  /** Where the embedded chat starts a new thread, when that is not the main view. */
++  readonly startNewThread?: NewThreadHandler;
+ }
+ 
+ /**
+diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
+index b4dea8ca0791cf586dcf3d59e5f4b4a269692303..d76d8f5cedf0e40db3574359c9e2ab5be3ffd533 100644
+--- a/apps/web/src/routeTree.gen.ts
++++ b/apps/web/src/routeTree.gen.ts
+@@ -25,6 +25,7 @@ import { Route as ChatSettingsRouteImport } from './routes/_chat.settings'
+ import { Route as ChatPullRequestsRouteImport } from './routes/_chat.pull-requests'
+ import { Route as ChatNewRouteImport } from './routes/_chat.new'
+ import { Route as ChatIssuesRouteImport } from './routes/_chat.issues'
++import { Route as ChatCanvasIndexRouteImport } from './routes/_chat.canvas.index'
+ import { Route as ThreadsEnvironmentIdThreadIdRouteImport } from './routes/threads.$environmentId.$threadId'
+ import { Route as ChatSettingsWorktreesRouteImport } from './routes/_chat.settings.worktrees'
+ import { Route as ChatSettingsVoiceRouteImport } from './routes/_chat.settings.voice'
+@@ -55,6 +56,7 @@ import { Route as ChatSettingsAppearanceRouteImport } from './routes/_chat.setti
+ import { Route as ChatSettingsAccessRouteImport } from './routes/_chat.settings.access'
+ import { Route as ChatSettingsAboutRouteImport } from './routes/_chat.settings.about'
+ import { Route as ChatDraftDraftIdRouteImport } from './routes/_chat.draft.$draftId'
++import { Route as ChatCanvasCanvasIdRouteImport } from './routes/_chat.canvas.$canvasId'
+ import { Route as ChatEnvironmentIdThreadIdRouteImport } from './routes/_chat.$environmentId.$threadId'
+ import { Route as ChatLinkedViaEnvironmentIdLinkedEnvironmentIdLinkedThreadIdRouteImport } from './routes/_chat.linked.$viaEnvironmentId.$linkedEnvironmentId.$linkedThreadId'
+ 
+@@ -137,6 +139,11 @@ const ChatIssuesRoute = ChatIssuesRouteImport.update({
+   path: '/issues',
+   getParentRoute: () => ChatRoute,
+ } as any)
++const ChatCanvasIndexRoute = ChatCanvasIndexRouteImport.update({
++  id: '/canvas/',
++  path: '/canvas/',
++  getParentRoute: () => ChatRoute,
++} as any)
+ const ThreadsEnvironmentIdThreadIdRoute =
+   ThreadsEnvironmentIdThreadIdRouteImport.update({
+     id: '/threads/$environmentId/$threadId',
+@@ -292,6 +299,11 @@ const ChatDraftDraftIdRoute = ChatDraftDraftIdRouteImport.update({
+   path: '/draft/$draftId',
+   getParentRoute: () => ChatRoute,
+ } as any)
++const ChatCanvasCanvasIdRoute = ChatCanvasCanvasIdRouteImport.update({
++  id: '/canvas/$canvasId',
++  path: '/canvas/$canvasId',
++  getParentRoute: () => ChatRoute,
++} as any)
+ const ChatEnvironmentIdThreadIdRoute =
+   ChatEnvironmentIdThreadIdRouteImport.update({
+     id: '/$environmentId/$threadId',
+@@ -324,6 +336,7 @@ export interface FileRoutesByFullPath {
+   '/workflows': typeof ChatWorkflowsRoute
+   '/projects/$projectKey': typeof ProjectsProjectKeyRoute
+   '/$environmentId/$threadId': typeof ChatEnvironmentIdThreadIdRoute
++  '/canvas/$canvasId': typeof ChatCanvasCanvasIdRoute
+   '/draft/$draftId': typeof ChatDraftDraftIdRoute
+   '/settings/about': typeof ChatSettingsAboutRoute
+   '/settings/access': typeof ChatSettingsAccessRoute
+@@ -354,6 +367,7 @@ export interface FileRoutesByFullPath {
+   '/settings/voice': typeof ChatSettingsVoiceRoute
+   '/settings/worktrees': typeof ChatSettingsWorktreesRoute
+   '/threads/$environmentId/$threadId': typeof ThreadsEnvironmentIdThreadIdRoute
++  '/canvas/': typeof ChatCanvasIndexRoute
+   '/linked/$viaEnvironmentId/$linkedEnvironmentId/$linkedThreadId': typeof ChatLinkedViaEnvironmentIdLinkedEnvironmentIdLinkedThreadIdRoute
+ }
+ export interface FileRoutesByTo {
+@@ -373,6 +387,7 @@ export interface FileRoutesByTo {
+   '/projects/$projectKey': typeof ProjectsProjectKeyRoute
+   '/': typeof ChatIndexRoute
+   '/$environmentId/$threadId': typeof ChatEnvironmentIdThreadIdRoute
++  '/canvas/$canvasId': typeof ChatCanvasCanvasIdRoute
+   '/draft/$draftId': typeof ChatDraftDraftIdRoute
+   '/settings/about': typeof ChatSettingsAboutRoute
+   '/settings/access': typeof ChatSettingsAccessRoute
+@@ -403,6 +418,7 @@ export interface FileRoutesByTo {
+   '/settings/voice': typeof ChatSettingsVoiceRoute
+   '/settings/worktrees': typeof ChatSettingsWorktreesRoute
+   '/threads/$environmentId/$threadId': typeof ThreadsEnvironmentIdThreadIdRoute
++  '/canvas': typeof ChatCanvasIndexRoute
+   '/linked/$viaEnvironmentId/$linkedEnvironmentId/$linkedThreadId': typeof ChatLinkedViaEnvironmentIdLinkedEnvironmentIdLinkedThreadIdRoute
+ }
+ export interface FileRoutesById {
+@@ -424,6 +440,7 @@ export interface FileRoutesById {
+   '/projects/$projectKey': typeof ProjectsProjectKeyRoute
+   '/_chat/': typeof ChatIndexRoute
+   '/_chat/$environmentId/$threadId': typeof ChatEnvironmentIdThreadIdRoute
++  '/_chat/canvas/$canvasId': typeof ChatCanvasCanvasIdRoute
+   '/_chat/draft/$draftId': typeof ChatDraftDraftIdRoute
+   '/_chat/settings/about': typeof ChatSettingsAboutRoute
+   '/_chat/settings/access': typeof ChatSettingsAccessRoute
+@@ -454,6 +471,7 @@ export interface FileRoutesById {
+   '/_chat/settings/voice': typeof ChatSettingsVoiceRoute
+   '/_chat/settings/worktrees': typeof ChatSettingsWorktreesRoute
+   '/threads/$environmentId/$threadId': typeof ThreadsEnvironmentIdThreadIdRoute
++  '/_chat/canvas/': typeof ChatCanvasIndexRoute
+   '/_chat/linked/$viaEnvironmentId/$linkedEnvironmentId/$linkedThreadId': typeof ChatLinkedViaEnvironmentIdLinkedEnvironmentIdLinkedThreadIdRoute
+ }
+ export interface FileRouteTypes {
+@@ -475,6 +493,7 @@ export interface FileRouteTypes {
+     | '/workflows'
+     | '/projects/$projectKey'
+     | '/$environmentId/$threadId'
++    | '/canvas/$canvasId'
+     | '/draft/$draftId'
+     | '/settings/about'
+     | '/settings/access'
+@@ -505,6 +524,7 @@ export interface FileRouteTypes {
+     | '/settings/voice'
+     | '/settings/worktrees'
+     | '/threads/$environmentId/$threadId'
++    | '/canvas/'
+     | '/linked/$viaEnvironmentId/$linkedEnvironmentId/$linkedThreadId'
+   fileRoutesByTo: FileRoutesByTo
+   to:
+@@ -524,6 +544,7 @@ export interface FileRouteTypes {
+     | '/projects/$projectKey'
+     | '/'
+     | '/$environmentId/$threadId'
++    | '/canvas/$canvasId'
+     | '/draft/$draftId'
+     | '/settings/about'
+     | '/settings/access'
+@@ -554,6 +575,7 @@ export interface FileRouteTypes {
+     | '/settings/voice'
+     | '/settings/worktrees'
+     | '/threads/$environmentId/$threadId'
++    | '/canvas'
+     | '/linked/$viaEnvironmentId/$linkedEnvironmentId/$linkedThreadId'
+   id:
+     | '__root__'
+@@ -574,6 +596,7 @@ export interface FileRouteTypes {
+     | '/projects/$projectKey'
+     | '/_chat/'
+     | '/_chat/$environmentId/$threadId'
++    | '/_chat/canvas/$canvasId'
+     | '/_chat/draft/$draftId'
+     | '/_chat/settings/about'
+     | '/_chat/settings/access'
+@@ -604,6 +627,7 @@ export interface FileRouteTypes {
+     | '/_chat/settings/voice'
+     | '/_chat/settings/worktrees'
+     | '/threads/$environmentId/$threadId'
++    | '/_chat/canvas/'
+     | '/_chat/linked/$viaEnvironmentId/$linkedEnvironmentId/$linkedThreadId'
+   fileRoutesById: FileRoutesById
+ }
+@@ -734,6 +758,13 @@ declare module '@tanstack/react-router' {
+       preLoaderRoute: typeof ChatIssuesRouteImport
+       parentRoute: typeof ChatRoute
+     }
++    '/_chat/canvas/': {
++      id: '/_chat/canvas/'
++      path: '/canvas'
++      fullPath: '/canvas/'
++      preLoaderRoute: typeof ChatCanvasIndexRouteImport
++      parentRoute: typeof ChatRoute
++    }
+     '/threads/$environmentId/$threadId': {
+       id: '/threads/$environmentId/$threadId'
+       path: '/threads/$environmentId/$threadId'
+@@ -944,6 +975,13 @@ declare module '@tanstack/react-router' {
+       preLoaderRoute: typeof ChatDraftDraftIdRouteImport
+       parentRoute: typeof ChatRoute
+     }
++    '/_chat/canvas/$canvasId': {
++      id: '/_chat/canvas/$canvasId'
++      path: '/canvas/$canvasId'
++      fullPath: '/canvas/$canvasId'
++      preLoaderRoute: typeof ChatCanvasCanvasIdRouteImport
++      parentRoute: typeof ChatRoute
++    }
+     '/_chat/$environmentId/$threadId': {
+       id: '/_chat/$environmentId/$threadId'
+       path: '/$environmentId/$threadId'
+@@ -1036,7 +1074,9 @@ interface ChatRouteChildren {
+   ChatWorkflowsRoute: typeof ChatWorkflowsRoute
+   ChatIndexRoute: typeof ChatIndexRoute
+   ChatEnvironmentIdThreadIdRoute: typeof ChatEnvironmentIdThreadIdRoute
++  ChatCanvasCanvasIdRoute: typeof ChatCanvasCanvasIdRoute
+   ChatDraftDraftIdRoute: typeof ChatDraftDraftIdRoute
++  ChatCanvasIndexRoute: typeof ChatCanvasIndexRoute
+   ChatLinkedViaEnvironmentIdLinkedEnvironmentIdLinkedThreadIdRoute: typeof ChatLinkedViaEnvironmentIdLinkedEnvironmentIdLinkedThreadIdRoute
+ }
+ 
+@@ -1049,7 +1089,9 @@ const ChatRouteChildren: ChatRouteChildren = {
+   ChatWorkflowsRoute: ChatWorkflowsRoute,
+   ChatIndexRoute: ChatIndexRoute,
+   ChatEnvironmentIdThreadIdRoute: ChatEnvironmentIdThreadIdRoute,
++  ChatCanvasCanvasIdRoute: ChatCanvasCanvasIdRoute,
+   ChatDraftDraftIdRoute: ChatDraftDraftIdRoute,
++  ChatCanvasIndexRoute: ChatCanvasIndexRoute,
+   ChatLinkedViaEnvironmentIdLinkedEnvironmentIdLinkedThreadIdRoute:
+     ChatLinkedViaEnvironmentIdLinkedEnvironmentIdLinkedThreadIdRoute,
+ }
+diff --git a/apps/web/src/routes/__root.tsx b/apps/web/src/routes/__root.tsx
+index ba416ab79af48d99df9d43ead32acf3d2030ff5d..a6dae5a2618fe2ac2b29ec9f086e84682e3e2afb 100644
+--- a/apps/web/src/routes/__root.tsx
++++ b/apps/web/src/routes/__root.tsx
+@@ -18,6 +18,7 @@ import { CheckIcon, CopyIcon } from "lucide-react";
+ import { useEffect, useEffectEvent, useRef, useState } from "react";
+ 
+ import { APP_DISPLAY_NAME, APP_VERSION } from "../branding";
++import { CanvasHost } from "../canvas/canvasNavigation";
+ import { AppSidebarLayout } from "../components/AppSidebarLayout";
+ import { CommandPalette } from "../components/CommandPalette";
+ import { CustomSnoozeDialogHost, UseInAnotherAppDialogHost } from "../components/LazyRootDialogs";
+@@ -259,6 +260,7 @@ function RootRouteBranch() {
+           hostedStatic={authGateState.status === "hosted-static"}
+         >
+           {appHosts}
++          <CanvasHost />
+           {primaryEnvironmentAuthenticated ? (
+             <EventRouter skipInitialBootstrapNavigation={returningFromWelcome} />
+           ) : null}
+diff --git a/packages/terminal-ghostty/src/surface.ts b/packages/terminal-ghostty/src/surface.ts
+index aed5bf09885544754e7e2d896b96c0993cca346d..6eb046e15fd68f3cda28b6ce7854ee3bcc74184d 100644
+--- a/packages/terminal-ghostty/src/surface.ts
++++ b/packages/terminal-ghostty/src/surface.ts
+@@ -198,19 +198,34 @@ function terminalScrollbarOffsetAtPointer(
+   return Math.round((thumbTop / travel) * geometry.maxOffset);
+ }
+ 
++/** A pointer inside `element` in its own CSS pixels, which an ancestor's transform may scale. */
++function localPointer(
++  element: HTMLElement,
++  clientX: number,
++  clientY: number,
++): { x: number; y: number; width: number; height: number } {
++  const bounds = element.getBoundingClientRect();
++  const scaleX = bounds.width / element.offsetWidth || 1;
++  const scaleY = bounds.height / element.offsetHeight || 1;
++  return {
++    x: (clientX - bounds.left) / scaleX,
++    y: (clientY - bounds.top) / scaleY,
++    width: bounds.width / scaleX,
++    height: bounds.height / scaleY,
++  };
++}
++
+ function terminalGridCellAt(options: {
+-  bounds: { left: number; top: number };
+-  clientX: number;
+-  clientY: number;
++  pointer: { x: number; y: number };
+   cols: number;
+   rows: number;
+   metrics: Pick<GhosttyCellMetrics, "width" | "height">;
+   padding: number;
+   originY: number;
+ }): { x: number; y: number } | null {
+-  const { bounds, clientX, clientY, cols, rows, metrics, padding, originY } = options;
+-  const gridX = clientX - bounds.left - padding;
+-  const gridY = clientY - bounds.top - originY;
++  const { pointer, cols, rows, metrics, padding, originY } = options;
++  const gridX = pointer.x - padding;
++  const gridY = pointer.y - originY;
+   if (gridX < 0 || gridY < 0 || gridX >= cols * metrics.width || gridY >= rows * metrics.height) {
+     return null;
+   }
+@@ -2295,20 +2310,20 @@ export class GhosttyTerminalSurface {
+     if (event.button !== 0) return;
+     const state = this.readScrollbarState();
+     if (state === null) return;
+-    const bounds = this.scrollbar.getBoundingClientRect();
+-    const geometry = terminalScrollbarGeometry(state, bounds.height);
++    const pointer = localPointer(this.scrollbar, event.clientX, event.clientY);
++    const geometry = terminalScrollbarGeometry(state, pointer.height);
+     if (geometry === null) return;
+     event.preventDefault();
+     event.stopPropagation();
+     this.scrollbarPress = { pointerId: event.pointerId, pointerType: event.pointerType };
+     this.scrollbarPointerOffset =
+       event.target === this.scrollbarThumb
+-        ? event.clientY - bounds.top - geometry.thumbTop
++        ? pointer.y - geometry.thumbTop
+         : geometry.thumbHeight / 2;
+     this.scrollbar.setPointerCapture(event.pointerId);
+     // WSLg moves arrive as an uncaptured pen that can leave the track, so follow them on the window.
+     this.view.addEventListener("pointermove", this.onScrollbarPointerMove, { capture: true });
+-    this.scrollbarToPointer(event.clientY, bounds);
++    this.scrollbarToPointer(pointer);
+   };
+ 
+   private readonly onScrollbarPointerMove = (event: PointerEvent) => {
+@@ -2321,7 +2336,7 @@ export class GhosttyTerminalSurface {
+     }
+     event.preventDefault();
+     event.stopPropagation();
+-    this.scrollbarToPointer(event.clientY, this.scrollbar.getBoundingClientRect());
++    this.scrollbarToPointer(localPointer(this.scrollbar, event.clientX, event.clientY));
+   };
+ 
+   private readonly onScrollbarPointerUp = (event: PointerEvent) => {
+@@ -2453,13 +2468,13 @@ export class GhosttyTerminalSurface {
+     this.requestRender();
+   }
+ 
+-  private scrollbarToPointer(clientY: number, bounds: DOMRect): void {
++  private scrollbarToPointer(pointer: { y: number; height: number }): void {
+     const state = this.scrollbarState;
+     if (state === null) return;
+     const offset = terminalScrollbarOffsetAtPointer(
+       state,
+-      bounds.height,
+-      clientY - bounds.top,
++      pointer.height,
++      pointer.y,
+       this.scrollbarPointerOffset,
+     );
+     this.scrollViewport(offset - state.offset);
+@@ -2671,21 +2686,15 @@ export class GhosttyTerminalSurface {
+   }
+ 
+   private cellAt(clientX: number, clientY: number): { x: number; y: number } {
+-    const bounds = this.canvas.getBoundingClientRect();
++    const pointer = localPointer(this.canvas, clientX, clientY);
+     return {
+       x: Math.max(
+         0,
+-        Math.min(
+-          this.cols - 1,
+-          Math.floor((clientX - bounds.left - CONTENT_PADDING) / this.metrics.width),
+-        ),
++        Math.min(this.cols - 1, Math.floor((pointer.x - CONTENT_PADDING) / this.metrics.width)),
+       ),
+       y: Math.max(
+         0,
+-        Math.min(
+-          this.rows - 1,
+-          Math.floor((clientY - bounds.top - this.originY) / this.metrics.height),
+-        ),
++        Math.min(this.rows - 1, Math.floor((pointer.y - this.originY) / this.metrics.height)),
+       ),
+     };
+   }
+@@ -2762,9 +2771,7 @@ export class GhosttyTerminalSurface {
+   ): TerminalLinkWithRange | null {
+     if (!this.snapshot) return null;
+     const cell = terminalGridCellAt({
+-      bounds: this.canvas.getBoundingClientRect(),
+-      clientX,
+-      clientY,
++      pointer: localPointer(this.canvas, clientX, clientY),
+       cols: this.cols,
+       rows: this.rows,
+       metrics: this.metrics,
+@@ -2830,7 +2837,7 @@ export class GhosttyTerminalSurface {
+     event: MouseEvent,
+     count = 1,
+   ): void {
+-    const bounds = this.canvas.getBoundingClientRect();
++    const pointer = localPointer(this.canvas, event.clientX, event.clientY);
+     const report = this.core.encodeMouse({
+       action,
+       button,
+@@ -2839,10 +2846,10 @@ export class GhosttyTerminalSurface {
+         (event.ctrlKey ? 1 << 1 : 0) |
+         (event.altKey ? 1 << 2 : 0) |
+         (event.metaKey ? 1 << 3 : 0),
+-      x: Math.max(0, event.clientX - bounds.left),
+-      y: Math.max(0, event.clientY - bounds.top),
+-      screenWidth: bounds.width,
+-      screenHeight: bounds.height,
++      x: Math.max(0, pointer.x),
++      y: Math.max(0, pointer.y),
++      screenWidth: pointer.width,
++      screenHeight: pointer.height,
+       cellWidth: this.metrics.width,
+       cellHeight: this.metrics.height,
+       paddingLeft: CONTENT_PADDING,
+@@ -2850,7 +2857,7 @@ export class GhosttyTerminalSurface {
+       rows: this.rows,
+       paddingRight: CONTENT_PADDING,
+       paddingTop: this.originY,
+-      paddingBottom: Math.max(0, bounds.height - this.originY - this.rows * this.metrics.height),
++      paddingBottom: Math.max(0, pointer.height - this.originY - this.rows * this.metrics.height),
+       anyButtonPressed: event.buttons !== 0,
+     });
+     const resolution = resolveTerminalMouseData(action, report, this.lastMouseMotionData);
