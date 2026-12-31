@@ -30,6 +30,18 @@ const withPanelFrom = (previous: PanelsByThread, panels: PanelsByThread, threadK
 const threadsOnCanvas = () =>
   new Map(readNodes().map(({ threadRef }) => [scopedThreadKey(threadRef), threadRef]));
 
+// Putting a panel back notifies the subscription below too, and would read as another request.
+let restoringPanel = false;
+// Outside the hook: React Compiler cannot optimize one that contains `finally`.
+function restorePanel(byThreadKey: PanelsByThread) {
+  restoringPanel = true;
+  try {
+    useRightPanelStore.setState({ byThreadKey });
+  } finally {
+    restoringPanel = false;
+  }
+}
+
 /**
  * The canvas has no side panel. A file or browser tab opened there gets its own node instead;
  * anything else goes to the full thread, which shows it.
@@ -37,48 +49,42 @@ const threadsOnCanvas = () =>
 export function useCanvasPanelRequests() {
   const onOpenThread = useEffectEvent(useOpenThread());
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to the panel store, whose panel this page does not draw
-  useEffect(
-    () =>
-      useRightPanelStore.subscribe((state, previous) => {
-        if (state.byThreadKey === previous.byThreadKey) return;
-        for (const [threadKey, threadRef] of threadsOnCanvas()) {
-          const now = activeSurface(state.byThreadKey, threadKey);
-          const before = activeSurface(previous.byThreadKey, threadKey);
-          if (now === undefined || now === before) continue;
-          const isOpen = (id: string) =>
-            state.byThreadKey[threadKey]?.surfaces.some((surface) => surface.id === id);
-          // A tab closed, and the panel fell back to its neighbour; nobody asked for that one.
-          if (before !== undefined && !isOpen(before.id)) continue;
-          if (now.kind === "preview" && now.id !== before?.id) {
-            useRightPanelStore.setState({
-              byThreadKey: withPanelFrom(previous.byThreadKey, state.byThreadKey, threadKey),
-            });
-            if (now.resourceId === null) void openBrowser(threadRef);
-            else showTab(threadRef, now.resourceId);
-            return;
-          }
-          if (now.kind === "files" || (now.kind === "file" && now.attachment === undefined)) {
-            const isRequest =
-              now.id !== before?.id ||
-              (now.kind === "file" &&
-                before.kind === "file" &&
-                now.revealRequestId !== before.revealRequestId);
-            if (!isRequest) continue;
-            useRightPanelStore.setState({
-              byThreadKey: withPanelFrom(previous.byThreadKey, state.byThreadKey, threadKey),
-            });
-            if (now.kind === "file") {
-              openFiles(threadRef, now.relativePath, {
-                reveal: { line: now.revealLine, requestId: now.revealRequestId },
-              });
-            } else openFiles(threadRef, null);
-            return;
-          }
-          if (now.id !== before?.id && owningProject(threadRef) === null) onOpenThread(threadRef);
+  useEffect(() => {
+    return useRightPanelStore.subscribe((state, previous) => {
+      if (restoringPanel || state.byThreadKey === previous.byThreadKey) return;
+      for (const [threadKey, threadRef] of threadsOnCanvas()) {
+        const now = activeSurface(state.byThreadKey, threadKey);
+        const before = activeSurface(previous.byThreadKey, threadKey);
+        if (now === undefined || now === before) continue;
+        const isOpen = (id: string) =>
+          state.byThreadKey[threadKey]?.surfaces.some((surface) => surface.id === id);
+        // A tab closed, and the panel fell back to its neighbour; nobody asked for that one.
+        if (before !== undefined && !isOpen(before.id)) continue;
+        if (now.kind === "preview" && now.id !== before?.id) {
+          restorePanel(withPanelFrom(previous.byThreadKey, state.byThreadKey, threadKey));
+          if (now.resourceId === null) void openBrowser(threadRef);
+          else showTab(threadRef, now.resourceId);
+          return;
         }
-      }),
-    [],
-  );
+        if (now.kind === "files" || (now.kind === "file" && now.attachment === undefined)) {
+          const isRequest =
+            now.id !== before?.id ||
+            (now.kind === "file" &&
+              before.kind === "file" &&
+              now.revealRequestId !== before.revealRequestId);
+          if (!isRequest) continue;
+          restorePanel(withPanelFrom(previous.byThreadKey, state.byThreadKey, threadKey));
+          if (now.kind === "file") {
+            openFiles(threadRef, now.relativePath, {
+              reveal: { line: now.revealLine, requestId: now.revealRequestId },
+            });
+          } else openFiles(threadRef, null);
+          return;
+        }
+        if (now.id !== before?.id && owningProject(threadRef) === null) onOpenThread(threadRef);
+      }
+    });
+  }, []);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to the floating browser store, whose player this page does not draw
   useEffect(
     () =>
