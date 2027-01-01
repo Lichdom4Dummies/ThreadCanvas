@@ -1,4 +1,4 @@
-# ThreadCanvas
+# ThreadCanvas: an unofficial canvas for T3 Code
 
 The ideal work surface for an ADHD-brained multi-taskpilled agent maxer is unambiguously a canvas. T3 Code is incredible. But it lacks a canvas. Now it has one.
 
